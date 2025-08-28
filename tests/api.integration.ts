@@ -1,0 +1,164 @@
+import { randomUUID } from 'node:crypto';
+import { Express } from 'express';
+import request from 'supertest';
+import { Pool } from 'pg';
+import { initializeDatabase } from '../src/db';
+import { createApp } from '../src/app';
+import { AuthStore } from '../src/auth/store';
+import { NoteStore } from '../src/notes/store';
+import { ObservationStore } from '../src/observations/store';
+
+jest.setTimeout(20000);
+
+const secret = 'integration-secret-at-least-32-characters';
+const password = 'correct horse battery staple';
+let admin: Pool;
+let pool: Pool;
+let schema: string;
+let app: Express;
+
+beforeAll(async () => {
+  if (!process.env.DATABASE_TEST_URL) throw new Error('DATABASE_TEST_URL is required');
+  schema = `fieldlog_test_${randomUUID().replace(/-/g, '')}`;
+  admin = new Pool({ connectionString: process.env.DATABASE_TEST_URL });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  pool = new Pool({
+    connectionString: process.env.DATABASE_TEST_URL,
+    options: `-c search_path=${schema}`,
+  });
+  await initializeDatabase(pool);
+  const accounts = new AuthStore(pool);
+  const observations = new ObservationStore(pool);
+  const notes = new NoteStore(pool);
+  app = createApp(accounts, observations, notes, secret, pool);
+});
+
+afterAll(async () => {
+  if (pool) await pool.end();
+  if (admin) {
+    try {
+      if (schema) await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    } finally {
+      await admin.end();
+    }
+  }
+});
+
+async function signup(email: string): Promise<{ token: string; id: string }> {
+  const response = await request(app).post('/v1/auth/signup').send({ email, password });
+  expect(response.status).toBe(201);
+  return { token: response.body.token as string, id: response.body.account.id as string };
+}
+
+it('uniquely indexes normalized emails and blocks a sixth login attempt', async () => {
+  const email = `member-${randomUUID()}@example.test`;
+  const [a, b] = await Promise.all([
+    request(app).post('/v1/auth/signup').send({ email, password }),
+    request(app).post('/v1/auth/signup').send({ email: email.toUpperCase(), password }),
+  ]);
+  expect([a.status, b.status].sort()).toEqual([201, 409]);
+  const authenticated = await request(app).post('/v1/auth/login').send({ email, password });
+  expect(authenticated.status).toBe(200);
+  expect((await request(app).get('/v1/me').set('Authorization', `Bearer ${authenticated.body.token}`)).status).toBe(200);
+  const attempts = await Promise.all(Array.from({ length: 8 }, () => request(app).post('/v1/auth/login')
+    .send({ email, password: 'wrong' })));
+  expect(attempts.map(({ status }) => status).sort()).toEqual([401, 401, 401, 401, 401, 429, 429, 429]);
+});
+
+it('keeps author permissions and parent-note integrity under concurrent deletion', async () => {
+  const owner = await signup(`owner-${randomUUID()}@example.test`);
+  const author = await signup(`author-${randomUUID()}@example.test`);
+  const created = await request(app).post('/v1/observations').set('Authorization', `Bearer ${owner.token}`)
+    .send({ title: 'Damaged bridge', description: 'Loose railing' });
+  expect(created.status).toBe(201);
+  const id = created.body.id as string;
+  expect(id).toMatch(/^[0-9a-f]{24}$/);
+  expect(created.body.createdAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  expect((await request(app).get(`/v1/observations/${id.toUpperCase()}`)
+    .set('Authorization', `Bearer ${owner.token}`)).status).toBe(200);
+  const path = `/v1/observations/${id}/notes`;
+  expect((await request(app).patch(`/v1/observations/${id}`).set('Authorization', `Bearer ${author.token}`)
+    .send({ status: 'closed' })).status).toBe(403);
+  const added = await request(app).post(path).set('Authorization', `Bearer ${author.token}`).send({ text: 'Missing bolt' });
+  expect(added.status).toBe(201);
+  expect(added.body.id).toMatch(/^[0-9a-f]{24}$/);
+  expect(added.body.createdAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  expect((await request(app).get(`${path.replace(id, id.toUpperCase())}`)
+    .set('Authorization', `Bearer ${owner.token}`)).status).toBe(200);
+  expect((await request(app).get(`/v1/observations/${id}`).set('Authorization', `Bearer ${owner.token}`)).body.noteCount).toBe(1);
+  expect((await request(app).delete(`${path}/${added.body.id}`).set('Authorization', `Bearer ${owner.token}`)).status).toBe(403);
+  const second = await request(app).post(path).set('Authorization', `Bearer ${author.token}`).send({ text: 'Second note' });
+  expect(second.status).toBe(201);
+  await pool.query(
+    'UPDATE notes SET created_at = $1 WHERE id = ANY($2::text[])',
+    [new Date('2025-08-21T00:00:00Z'), [added.body.id as string, second.body.id as string]],
+  );
+  const firstPage = await request(app).get(`${path}?limit=1`).set('Authorization', `Bearer ${owner.token}`);
+  const cursor = JSON.parse(Buffer.from(firstPage.body.nextCursor as string, 'base64url').toString('utf8')) as {
+    createdAt: string; id: string;
+  };
+  expect(cursor).toEqual({
+    createdAt: '2025-08-21T00:00:00.000Z',
+    id: firstPage.body.items[0].id,
+  });
+  const nextPage = await request(app).get(`${path}?limit=1&cursor=${encodeURIComponent(firstPage.body.nextCursor as string)}`)
+    .set('Authorization', `Bearer ${owner.token}`);
+  expect([firstPage.body.items[0].id, nextPage.body.items[0].id])
+    .toEqual([added.body.id, second.body.id].sort().reverse());
+  expect(nextPage.body.nextCursor).toBeNull();
+  const uppercaseCursor = Buffer.from(JSON.stringify({ ...cursor, id: cursor.id.toUpperCase() })).toString('base64url');
+  const repeated = await request(app).get(`${path}?limit=1&cursor=${uppercaseCursor}`)
+    .set('Authorization', `Bearer ${owner.token}`);
+  expect(repeated.body.items[0].id).toBe(nextPage.body.items[0].id);
+  const race = await Promise.all([
+    request(app).delete(`/v1/observations/${id}`).set('Authorization', `Bearer ${owner.token}`),
+    ...Array.from({ length: 6 }, () => request(app).post(path).set('Authorization', `Bearer ${author.token}`)
+      .send({ text: 'Concurrent note' })),
+  ]);
+  expect(race[0].status).toBe(204);
+  for (const response of race.slice(1)) expect([201, 404]).toContain(response.status);
+  expect((await request(app).post(path).set('Authorization', `Bearer ${author.token}`).send({ text: 'Too late' })).status).toBe(404);
+  expect((await pool.query('SELECT count(*)::integer AS count FROM notes WHERE observation_id = $1', [id])).rows[0].count).toBe(0);
+  expect((await pool.query('SELECT count(*)::integer AS count FROM observations WHERE id = $1', [id])).rows[0].count).toBe(0);
+});
+
+it('adds a note while another transaction holds a parent key-share lock', async () => {
+  const owner = await signup(`parallel-${randomUUID()}@example.test`);
+  const observation = await new ObservationStore(pool).create(owner.id, {
+    title: 'Shared parent', description: 'Parallel notes', status: 'open',
+  });
+  const holder = await pool.connect();
+  const concurrentPool = new Pool({
+    connectionString: process.env.DATABASE_TEST_URL,
+    options: `-c search_path=${schema} -c lock_timeout=1000`,
+  });
+  try {
+    await holder.query('BEGIN');
+    await holder.query('SELECT id FROM observations WHERE id = $1 FOR KEY SHARE', [observation.id]);
+    const note = await new NoteStore(concurrentPool).create(observation.id, owner.id, 'Concurrent insertion');
+    expect(note.observationId).toBe(observation.id);
+    expect(await new NoteStore(pool).count(observation.id)).toBe(1);
+  } finally {
+    await holder.query('ROLLBACK');
+    holder.release();
+    await concurrentPool.end();
+    await new ObservationStore(pool).remove(observation.id, owner.id);
+  }
+});
+
+it('does not persist a note when its insert fails and accepts the next write', async () => {
+  const owner = await signup(`failure-${randomUUID()}@example.test`);
+  const observations = new ObservationStore(pool);
+  const notes = new NoteStore(pool);
+  const parent = await observations.create(owner.id, { title: 'Failed write', description: 'Rollback required', status: 'open' });
+  await pool.query("ALTER TABLE notes ADD CONSTRAINT reject_test_note CHECK (text <> 'Rejected by validator')");
+  try {
+    await expect(notes.create(parent.id, owner.id, 'Rejected by validator')).rejects.toThrow();
+    expect((await observations.find(parent.id))?.updatedAt).toBe(parent.updatedAt);
+    expect(await notes.count(parent.id)).toBe(0);
+  } finally {
+    await pool.query('ALTER TABLE notes DROP CONSTRAINT reject_test_note');
+  }
+  expect((await notes.create(parent.id, owner.id, 'Accepted after rollback')).text).toBe('Accepted after rollback');
+  expect(await notes.count(parent.id)).toBe(1);
+});

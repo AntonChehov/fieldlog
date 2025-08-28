@@ -1,0 +1,33 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '22.18.0'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - name: Start PostgreSQL
+        run: |
+          docker run -d --rm --name fieldlog-ci-postgres -p 127.0.0.1:5433:5432 \
+            -e POSTGRES_USER=fieldlog -e POSTGRES_PASSWORD=fieldlog-ci-password \
+            -e POSTGRES_DB=fieldlog postgres:17.6
+          for attempt in {1..30}; do
+            if docker exec fieldlog-ci-postgres pg_isready -U fieldlog -d fieldlog >/dev/null 2>&1; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - run: npm run test:integration
+        env:
+          DATABASE_TEST_URL: postgres://fieldlog:fieldlog-ci-password@127.0.0.1:5433/fieldlog
+      - if: always()
+        run: docker stop fieldlog-ci-postgres || true
