@@ -23,7 +23,7 @@ function present(row: NoteRow): Note {
   return {
     id: row.id, observationId: row.observation_id,
     authorId: row.author_id, text: row.text,
-    createdAt: row.created_at.toISOString(),
+    createdAt: row.created_at.toISOString(), updatedAt: row.updated_at?.toISOString(),
   };
 }
 
@@ -88,10 +88,10 @@ export class NoteStore {
 
   async update(observationId: string, noteId: string, authorId: string, text: string): Promise<Note> {
     const { rows } = await this.pool.query<NoteRow>(
-      `UPDATE notes SET text = $4
+      `UPDATE notes SET text = $4, updated_at = $5
        WHERE id = $1 AND observation_id = $2 AND author_id = $3
        RETURNING id, observation_id, author_id, text, created_at, updated_at`,
-      [noteId, observationId, authorId, text],
+      [noteId, observationId, authorId, text, new Date()],
     );
     if (rows[0]) return present(rows[0]);
     const existing = await this.pool.query('SELECT id FROM notes WHERE id = $1 AND observation_id = $2', [noteId, observationId]);

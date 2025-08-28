@@ -161,9 +161,11 @@ it('allows only a note author to edit text without resurrecting a deleted observ
   const edited = await request(app).patch(url).set('Authorization', `Bearer ${author.token}`).send({ text: '  New wording  ' });
   expect(edited.status).toBe(200);
   expect(edited.body.text).toBe('New wording');
+  expect(Date.parse(edited.body.updatedAt as string)).toBeGreaterThanOrEqual(Date.parse(note.body.createdAt as string));
   expect(edited.body.createdAt).toBe(note.body.createdAt);
   const listing = await request(app).get(path).set('Authorization', `Bearer ${owner.token}`);
   expect(listing.body.items[0].text).toBe('New wording');
+  expect(listing.body.items[0].updatedAt).toBe(edited.body.updatedAt);
   const detail = await request(app).get(`/v1/observations/${created.body.id as string}`)
     .set('Authorization', `Bearer ${owner.token}`);
   expect(detail.body.noteCount).toBe(1);

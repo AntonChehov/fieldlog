@@ -43,7 +43,7 @@ Authenticated accounts can create, read, list and filter observations. `POST /v1
 
 ## Notes
 
-`POST /v1/observations/:id/notes` accepts `{ "text": "1-2000 characters" }`. Listings use the same pagination. Only the author can `PATCH` a note's text (200) or `DELETE` it (204). Foreign writes return 403; deleted notes or observations return 404. Deleting an observation removes its notes atomically.
+`POST /v1/observations/:id/notes` accepts `{ "text": "1-2000 characters" }`. Listings use the same pagination. Only the author can `PATCH` a note's text (200, with `updatedAt`) or `DELETE` it (204); new notes omit `updatedAt`. Foreign writes return 403; deleted notes or observations return 404. Deleting an observation removes its notes atomically.
 
 ## Local walkthrough
 
@@ -69,7 +69,7 @@ note=$(curl -fsS -X POST "$base/observations/$id/notes" \
 note_id=$(printf '%s' "$note" | jq -r .id)
 curl -fsS -X PATCH "$base/observations/$id/notes/$note_id" \
   -H "Authorization: Bearer $teammate_token" -H 'Content-Type: application/json' \
-  -d '{"text":"Replace railing"}' | jq '{id, text, createdAt}'
+  -d '{"text":"Replace railing"}' | jq '{id, text, createdAt, updatedAt}'
 curl -fsS "$base/observations/$id" -H "Authorization: Bearer $token" \
   | jq '{id, title, status, noteCount}'
 curl -s -o /dev/null -w '%{http_code}\n' -X PATCH "$base/observations/$id/notes/$note_id" \
@@ -77,4 +77,4 @@ curl -s -o /dev/null -w '%{http_code}\n' -X PATCH "$base/observations/$id/notes/
   -d '{"text":"Owner cannot edit teammate note"}'
 ```
 
-The edit keeps `createdAt`, the observation has `noteCount: 1`, and the owner's attempt to edit a teammate's note returns 403.
+The edit returns `updatedAt` without changing `createdAt`, the observation has `noteCount: 1`, and the owner's attempt to edit a teammate's note returns 403.
