@@ -174,6 +174,35 @@ it('allows only a note author to edit text without resurrecting a deleted observ
   expect((await pool.query('SELECT count(*)::integer AS count FROM notes WHERE id = $1', [note.body.id as string])).rows[0].count).toBe(0);
 });
 
+it('keeps observation pages stable with equal timestamps, a status filter, and a newer insert', async () => {
+  const owner = await signup(`pages-${randomUUID()}@example.test`);
+  const create = (title: string) => request(app).post('/v1/observations')
+    .set('Authorization', `Bearer ${owner.token}`).send({ title, description: 'Field check' });
+  const [first, second, closed] = await Promise.all([create('First'), create('Second'), create('Closed')]);
+  expect([first.status, second.status, closed.status]).toEqual([201, 201, 201]);
+  expect((await request(app).patch(`/v1/observations/${closed.body.id as string}`)
+    .set('Authorization', `Bearer ${owner.token}`).send({ status: 'closed' })).status).toBe(200);
+  const openIds = [first.body.id as string, second.body.id as string].sort().reverse();
+  await pool.query(
+    'UPDATE observations SET created_at = $1 WHERE id = ANY($2::text[])',
+    [new Date('2025-08-21T00:00:00Z'), [first, second, closed].map(({ body }) => body.id as string)],
+  );
+  const path = '/v1/observations?status=open&limit=1';
+  const page = await request(app).get(path).set('Authorization', `Bearer ${owner.token}`);
+  expect(page.status).toBe(200);
+  expect(page.body.items.map((item: { id: string }) => item.id)).toEqual(openIds.slice(0, 1));
+  expect(typeof page.body.nextCursor).toBe('string');
+  expect((await create('Newer')).status).toBe(201);
+  const next = await request(app).get(`${path}&cursor=${encodeURIComponent(page.body.nextCursor as string)}`)
+    .set('Authorization', `Bearer ${owner.token}`);
+  expect(next.body.items.map((item: { id: string }) => item.id)).toEqual(openIds.slice(1));
+  expect(next.body.nextCursor).toBeNull();
+  const filtered = await request(app).get('/v1/observations?status=closed')
+    .set('Authorization', `Bearer ${owner.token}`);
+  expect(filtered.body.items.map((item: { id: string }) => item.id)).toContain(closed.body.id);
+  expect(filtered.body.items).toHaveLength(1);
+});
+
 it('does not persist a note when its insert fails and accepts the next write', async () => {
   const owner = await signup(`failure-${randomUUID()}@example.test`);
   const observations = new ObservationStore(pool);
