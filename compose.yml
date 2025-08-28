@@ -1,0 +1,27 @@
+services:
+  postgres:
+    image: postgres:17.6
+    environment:
+      POSTGRES_DB: fieldlog
+      POSTGRES_USER: fieldlog
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a PostgreSQL password}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fieldlog -d fieldlog"]
+      interval: 2s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://fieldlog:${POSTGRES_PASSWORD}@postgres:5432/fieldlog
+      JWT_SECRET: ${JWT_SECRET:?Set a random JWT_SECRET of at least 32 characters}
+      PORT: 5050
+      HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:5050:5050"
+volumes:
+  postgres-data:
