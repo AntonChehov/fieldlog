@@ -203,6 +203,30 @@ it('keeps observation pages stable with equal timestamps, a status filter, and a
   expect(filtered.body.items).toHaveLength(1);
 });
 
+it('never resurrects an observation or note during concurrent edits and deletion', async () => {
+  const owner = await signup(`race-owner-${randomUUID()}@example.test`);
+  const author = await signup(`race-author-${randomUUID()}@example.test`);
+  const created = await request(app).post('/v1/observations').set('Authorization', `Bearer ${owner.token}`)
+    .send({ title: 'Fallen tree', description: 'East path' });
+  expect(created.status).toBe(201);
+  const observationId = created.body.id as string;
+  const note = await request(app).post(`/v1/observations/${observationId}/notes`)
+    .set('Authorization', `Bearer ${author.token}`).send({ text: 'Clear the path' });
+  expect(note.status).toBe(201);
+  const [changed, edited, deleted] = await Promise.all([
+    request(app).patch(`/v1/observations/${observationId}`).set('Authorization', `Bearer ${owner.token}`)
+      .send({ status: 'closed' }),
+    request(app).patch(`/v1/observations/${observationId}/notes/${note.body.id as string}`)
+      .set('Authorization', `Bearer ${author.token}`).send({ text: 'Needs equipment' }),
+    request(app).delete(`/v1/observations/${observationId}`).set('Authorization', `Bearer ${owner.token}`),
+  ]);
+  expect([200, 404]).toContain(changed.status);
+  expect([200, 404]).toContain(edited.status);
+  expect(deleted.status).toBe(204);
+  expect((await pool.query('SELECT count(*)::integer AS count FROM observations WHERE id = $1', [observationId])).rows[0].count).toBe(0);
+  expect((await pool.query('SELECT count(*)::integer AS count FROM notes WHERE observation_id = $1', [observationId])).rows[0].count).toBe(0);
+});
+
 it('does not persist a note when its insert fails and accepts the next write', async () => {
   const owner = await signup(`failure-${randomUUID()}@example.test`);
   const observations = new ObservationStore(pool);
