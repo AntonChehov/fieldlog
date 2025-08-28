@@ -146,6 +146,34 @@ it('adds a note while another transaction holds a parent key-share lock', async 
   }
 });
 
+it('allows only a note author to edit text without resurrecting a deleted observation', async () => {
+  const owner = await signup(`owner-${randomUUID()}@example.test`);
+  const author = await signup(`author-${randomUUID()}@example.test`);
+  const created = await request(app).post('/v1/observations').set('Authorization', `Bearer ${owner.token}`)
+    .send({ title: 'Trail', description: 'Closed path' });
+  expect(created.status).toBe(201);
+  const path = `/v1/observations/${created.body.id as string}/notes`;
+  const note = await request(app).post(path).set('Authorization', `Bearer ${author.token}`).send({ text: 'Old wording' });
+  expect(note.status).toBe(201);
+  expect(note.body).not.toHaveProperty('updatedAt');
+  const url = `${path}/${note.body.id as string}`;
+  expect((await request(app).patch(url).set('Authorization', `Bearer ${owner.token}`).send({ text: 'Foreign edit' })).status).toBe(403);
+  const edited = await request(app).patch(url).set('Authorization', `Bearer ${author.token}`).send({ text: '  New wording  ' });
+  expect(edited.status).toBe(200);
+  expect(edited.body.text).toBe('New wording');
+  expect(edited.body.createdAt).toBe(note.body.createdAt);
+  const listing = await request(app).get(path).set('Authorization', `Bearer ${owner.token}`);
+  expect(listing.body.items[0].text).toBe('New wording');
+  const detail = await request(app).get(`/v1/observations/${created.body.id as string}`)
+    .set('Authorization', `Bearer ${owner.token}`);
+  expect(detail.body.noteCount).toBe(1);
+  expect((await request(app).delete(`/v1/observations/${created.body.id as string}`)
+    .set('Authorization', `Bearer ${owner.token}`)).status).toBe(204);
+  expect((await request(app).patch(url).set('Authorization', `Bearer ${author.token}`)
+    .send({ text: 'Too late' })).status).toBe(404);
+  expect((await pool.query('SELECT count(*)::integer AS count FROM notes WHERE id = $1', [note.body.id as string])).rows[0].count).toBe(0);
+});
+
 it('does not persist a note when its insert fails and accepts the next write', async () => {
   const owner = await signup(`failure-${randomUUID()}@example.test`);
   const observations = new ObservationStore(pool);

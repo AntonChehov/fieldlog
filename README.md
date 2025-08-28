@@ -43,5 +43,5 @@ Authenticated accounts can create, read, list and filter observations. `POST /v1
 
 ## Notes
 
-`POST /v1/observations/:id/notes` accepts `{ "text": "1-2000 characters" }`. Listings use the same pagination. Only the author can `DELETE` a note (204). Foreign writes return 403; deleted notes or observations return 404. Deleting an observation removes its notes atomically.
+`POST /v1/observations/:id/notes` accepts `{ "text": "1-2000 characters" }`. Listings use the same pagination. Only the author can `PATCH` a note's text (200) or `DELETE` it (204). Foreign writes return 403; deleted notes or observations return 404. Deleting an observation removes its notes atomically.
 

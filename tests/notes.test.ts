@@ -18,6 +18,7 @@ function testApp() {
     create: jest.fn().mockResolvedValue(note),
     list: jest.fn().mockResolvedValue({ items: [note], nextCursor: null }),
     count: jest.fn().mockResolvedValue(1),
+    update: jest.fn().mockResolvedValue(note),
     remove: jest.fn().mockResolvedValue(undefined),
   };
   const observations = { find: jest.fn().mockResolvedValue({ id: observationId, ownerId: authorId }) };
@@ -44,6 +45,18 @@ it('does not delete another author’s note and rejects missing parents', async 
   expect((await request(app).delete(url).set('Authorization', `Bearer ${token}`)).status).toBe(403);
   notes.create.mockRejectedValueOnce(new ObservationNotFoundError());
   expect((await request(app).post(`/v1/observations/${observationId}/notes`).set('Authorization', `Bearer ${token}`).send({ text: 'Note' })).status).toBe(404);
+});
+
+it('updates only the author’s note and rejects malformed or unauthorized writes', async () => {
+  const { app, notes } = testApp();
+  const url = `/v1/observations/${observationId}/notes/${noteId}`;
+  expect((await request(app).patch(url).send({ text: 'Fixed' })).status).toBe(401);
+  expect((await request(app).patch(url).set('Authorization', `Bearer ${token}`).send({ text: '  Fixed  ' })).status).toBe(200);
+  expect(notes.update).toHaveBeenCalledWith(observationId, noteId, authorId, 'Fixed');
+  notes.update.mockRejectedValueOnce(new ForbiddenNoteError());
+  expect((await request(app).patch(url).set('Authorization', `Bearer ${token}`).send({ text: 'Fixed' })).status).toBe(403);
+  expect((await request(app).patch(url).set('Authorization', `Bearer ${token}`).send({ text: ' ', authorId })).status).toBe(400);
+  expect((await request(app).patch(url.replace(noteId, 'bad-id')).set('Authorization', `Bearer ${token}`).send({ text: 'Fixed' })).status).toBe(400);
 });
 
 it('rejects invalid note fields and query cursors', async () => {

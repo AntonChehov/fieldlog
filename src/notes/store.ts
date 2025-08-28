@@ -86,6 +86,19 @@ export class NoteStore {
     return Number(rows[0].count);
   }
 
+  async update(observationId: string, noteId: string, authorId: string, text: string): Promise<Note> {
+    const { rows } = await this.pool.query<NoteRow>(
+      `UPDATE notes SET text = $4
+       WHERE id = $1 AND observation_id = $2 AND author_id = $3
+       RETURNING id, observation_id, author_id, text, created_at, updated_at`,
+      [noteId, observationId, authorId, text],
+    );
+    if (rows[0]) return present(rows[0]);
+    const existing = await this.pool.query('SELECT id FROM notes WHERE id = $1 AND observation_id = $2', [noteId, observationId]);
+    if (existing.rowCount !== 0) throw new ForbiddenNoteError('Not the note author');
+    throw new NoteNotFoundError('Note not found');
+  }
+
   async remove(observationId: string, noteId: string, authorId: string): Promise<void> {
     const result = await this.pool.query(
       'DELETE FROM notes WHERE id = $1 AND observation_id = $2 AND author_id = $3',

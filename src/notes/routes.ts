@@ -39,6 +39,16 @@ export function createNoteRouter(store: NoteStore, secret: string): Router {
     const result = await store.list(request.params.observationId, limit, after ?? undefined);
     response.status(200).json(result);
   }));
+  router.patch('/:observationId/notes/:noteId', asyncRoute(async (request, response) => {
+    if (!idSchema.safeParse(request.params.observationId).success || !idSchema.safeParse(request.params.noteId).success) {
+      response.status(400).json({ error: 'Invalid id' }); return;
+    }
+    const parsed = noteSchema.safeParse(request.body);
+    if (!parsed.success) { response.status(400).json({ error: 'Invalid note' }); return; }
+    const account = response.locals.account as { id: string };
+    const note = await store.update(request.params.observationId, request.params.noteId, account.id, parsed.data.text);
+    response.status(200).json(note);
+  }));
   router.delete('/:observationId/notes/:noteId', asyncRoute(async (request, response) => {
     if (!idSchema.safeParse(request.params.observationId).success || !idSchema.safeParse(request.params.noteId).success) {
       response.status(400).json({ error: 'Invalid id' }); return;
