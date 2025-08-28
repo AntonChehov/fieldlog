@@ -45,3 +45,36 @@ Authenticated accounts can create, read, list and filter observations. `POST /v1
 
 `POST /v1/observations/:id/notes` accepts `{ "text": "1-2000 characters" }`. Listings use the same pagination. Only the author can `PATCH` a note's text (200) or `DELETE` it (204). Foreign writes return 403; deleted notes or observations return 404. Deleting an observation removes its notes atomically.
 
+## Local walkthrough
+
+With Compose running, `curl` and `jq` exercise an owner-and-teammate flow. Use a private password for persistent data.
+
+```sh
+base=http://localhost:5050/v1
+email="walker-$(date +%s%N)@example.test"
+signup=$(curl -fsS -X POST "$base/auth/signup" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"$email\",\"password\":\"local-demo-passphrase\"}")
+token=$(printf '%s' "$signup" | jq -r .token)
+teammate_email="teammate-$(date +%s%N)@example.test"
+teammate=$(curl -fsS -X POST "$base/auth/signup" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"$teammate_email\",\"password\":\"local-demo-passphrase\"}")
+teammate_token=$(printf '%s' "$teammate" | jq -r .token)
+observation=$(curl -fsS -X POST "$base/observations" \
+  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d '{"title":"Loose bridge","description":"North trail"}')
+id=$(printf '%s' "$observation" | jq -r .id)
+note=$(curl -fsS -X POST "$base/observations/$id/notes" \
+  -H "Authorization: Bearer $teammate_token" -H 'Content-Type: application/json' \
+  -d '{"text":"Inspect railing"}')
+note_id=$(printf '%s' "$note" | jq -r .id)
+curl -fsS -X PATCH "$base/observations/$id/notes/$note_id" \
+  -H "Authorization: Bearer $teammate_token" -H 'Content-Type: application/json' \
+  -d '{"text":"Replace railing"}' | jq '{id, text, createdAt}'
+curl -fsS "$base/observations/$id" -H "Authorization: Bearer $token" \
+  | jq '{id, title, status, noteCount}'
+curl -s -o /dev/null -w '%{http_code}\n' -X PATCH "$base/observations/$id/notes/$note_id" \
+  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d '{"text":"Owner cannot edit teammate note"}'
+```
+
+The edit keeps `createdAt`, the observation has `noteCount: 1`, and the owner's attempt to edit a teammate's note returns 403.
