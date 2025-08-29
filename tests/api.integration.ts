@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Express } from 'express';
 import request from 'supertest';
 import { Pool } from 'pg';
-import { initializeDatabase } from '../src/db';
+import { initializeDatabase, pruneExpiredLogins } from '../src/db';
 import { createApp } from '../src/app';
 import { AuthStore } from '../src/auth/store';
 import { NoteStore } from '../src/notes/store';
@@ -63,6 +63,42 @@ it('uniquely indexes normalized emails and blocks a sixth login attempt', async 
   const attempts = await Promise.all(Array.from({ length: 8 }, () => request(app).post('/v1/auth/login')
     .send({ email, password: 'wrong' })));
   expect(attempts.map(({ status }) => status).sort()).toEqual([401, 401, 401, 401, 401, 429, 429, 429]);
+});
+
+it('reopens the login window after expiry before cleanup', async () => {
+  const email = `window-${randomUUID()}@example.test`;
+  expect((await request(app).post('/v1/auth/signup').send({ email, password })).status).toBe(201);
+  const login = (candidate: string) => request(app).post('/v1/auth/login')
+    .send({ email, password: candidate });
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    expect((await login('wrong')).status).toBe(401);
+  }
+  expect((await login(password)).status).toBe(429);
+  const expired = await pool.query(
+    "UPDATE failed_logins SET expires_at = to_timestamp(0) WHERE (key::jsonb ->> 1) = $1 AND count = 6",
+    [email],
+  );
+  expect(expired.rowCount).toBe(1);
+  const pending = await pool.query(
+    "SELECT count(*)::integer AS count FROM failed_logins WHERE (key::jsonb ->> 1) = $1 AND expires_at < now()",
+    [email],
+  );
+  expect(pending.rows[0].count).toBe(1);
+  expect((await login(password)).status).toBe(200);
+  expect((await login('wrong')).status).toBe(401);
+});
+
+it('removes expired login reservations without dropping active windows', async () => {
+  await pool.query(
+    `INSERT INTO failed_logins (key, count, expires_at)
+     VALUES ($1, 1, to_timestamp(0)), ($2, 1, now() + interval '15 minutes')`,
+    [JSON.stringify(['expired', 'expired@example.test']), JSON.stringify(['active', 'active@example.test'])],
+  );
+  await pruneExpiredLogins(pool);
+  const result = await pool.query('SELECT key FROM failed_logins WHERE key = ANY($1::text[])', [
+    [JSON.stringify(['expired', 'expired@example.test']), JSON.stringify(['active', 'active@example.test'])],
+  ]);
+  expect(result.rows.map(({ key }: { key: string }) => key)).toEqual([JSON.stringify(['active', 'active@example.test'])]);
 });
 
 it('keeps author permissions and parent-note integrity under concurrent deletion', async () => {
